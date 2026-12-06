@@ -1,6 +1,10 @@
 import { debugLog } from '../utils/Debug.js';
 import { createDueDateElement } from '../ui/DomHelpers.js';
 
+// Subscription retry: every 3 s for up to 2 minutes
+const SUBSCRIBE_MAX_ATTEMPTS = 40;
+const SUBSCRIBE_RETRY_DELAY_MS = 3000;
+
 /**
  * Subscribe to todo items using the exact HA core method
  * @param {string} entityId - Entity ID for the todo list
@@ -13,34 +17,42 @@ export async function subscribeToTodoItems(entityId, hass) {
     return () => {};
   }
 
-  try {
-    debugLog(`Subscribing to todo items for ${entityId} using HA core method`);
+  // Retry: after an HA restart the frontend can reconnect before the todo
+  // integration has registered its WebSocket commands (unknown_command).
+  for (let attempt = 1; attempt <= SUBSCRIBE_MAX_ATTEMPTS; attempt++) {
+    try {
+      debugLog(`Subscribing to todo items for ${entityId} using HA core method`);
 
-    // Use the exact method from HA core
-    const unsubscribe = hass.connection.subscribeMessage(
-      (update) => {
-        debugLog(`Received todo update for ${entityId}:`, update);
+      // Await so a rejected subscription is caught here, not by the caller
+      const unsubscribe = await hass.connection.subscribeMessage(
+        (update) => {
+          debugLog(`Received todo update for ${entityId}:`, update);
 
-        // This will be handled by the card instance
-        const event = new CustomEvent('todo-items-updated', {
-          detail: { entityId, items: update.items || [] },
-          bubbles: true,
-          composed: true
-        });
-        document.dispatchEvent(event);
-      },
-      {
-        type: 'todo/item/subscribe',
-        entity_id: entityId
+          // This will be handled by the card instance
+          const event = new CustomEvent('todo-items-updated', {
+            detail: { entityId, items: update.items || [] },
+            bubbles: true,
+            composed: true
+          });
+          document.dispatchEvent(event);
+        },
+        {
+          type: 'todo/item/subscribe',
+          entity_id: entityId
+        }
+      );
+
+      debugLog(`Successfully subscribed to ${entityId}`);
+      return unsubscribe;
+    } catch (error) {
+      debugLog(`Subscription attempt ${attempt} failed for ${entityId}:`, error);
+      if (attempt < SUBSCRIBE_MAX_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, SUBSCRIBE_RETRY_DELAY_MS));
       }
-    );
-
-    debugLog(`Successfully subscribed to ${entityId}`);
-    return unsubscribe;
-  } catch (error) {
-    debugLog(`Subscription failed for ${entityId}:`, error);
-    return () => {};
+    }
   }
+
+  return () => {};
 }
 
 /**
